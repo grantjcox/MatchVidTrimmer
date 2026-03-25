@@ -1,0 +1,236 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MatchVidTrimmer</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <header>
+    <h1>⚙️ MatchVidTrimmer</h1>
+    <p class="subtitle">Extract the autonomous period from FRC match videos</p>
+  </header>
+
+  <main>
+    <!-- Tab buttons -->
+    <div class="tabs">
+      <button class="tab-btn active" onclick="showTab('single')">Single Video</button>
+      <button class="tab-btn" onclick="showTab('batch')">Batch (CSV)</button>
+    </div>
+
+    <!-- Single video tab -->
+    <div id="tab-single" class="tab-panel">
+      <form id="trim-form">
+        <div class="field">
+          <label for="url">YouTube URL</label>
+          <input
+            type="url"
+            id="url"
+            name="url"
+            placeholder="https://www.youtube.com/watch?v=..."
+            required
+            autocomplete="off"
+            autocorrect="off"
+            spellcheck="false"
+          />
+        </div>
+
+        <div class="field">
+          <label for="team_number">
+            Team Number
+            <span class="optional">(optional — crops to your team's side)</span>
+          </label>
+          <input
+            type="number"
+            id="team_number"
+            name="team_number"
+            placeholder="e.g. 254"
+            min="1"
+            max="99999"
+          />
+        </div>
+
+        <button type="submit" class="btn-primary" id="trim-btn">
+          Trim Autonomous Period
+        </button>
+      </form>
+    </div>
+
+    <!-- Batch tab -->
+    <div id="tab-batch" class="tab-panel hidden">
+      <p class="help-text">
+        Upload a CSV file with one video per row:<br/>
+        <code>youtube_url, team_number (optional)</code>
+      </p>
+      <p class="help-text example">
+        Example:<br/>
+        <code>https://youtube.com/watch?v=abc123, 254</code><br/>
+        <code>https://youtube.com/watch?v=xyz789, 1678</code>
+      </p>
+
+      <form id="batch-form" enctype="multipart/form-data">
+        <div class="field">
+          <label for="csv_file">CSV File</label>
+          <input type="file" id="csv_file" name="csv_file" accept=".csv,text/csv" required />
+        </div>
+
+        <button type="submit" class="btn-primary" id="batch-btn">
+          Process &amp; Stitch
+        </button>
+      </form>
+    </div>
+
+    <!-- Status panel (shown during processing) -->
+    <div id="status-panel" class="hidden">
+      <div class="status-header">
+        <div id="status-indicator" class="indicator running"></div>
+        <span id="status-label">Processing...</span>
+      </div>
+
+      <div id="log" class="log"></div>
+
+      <div id="download-area" class="hidden">
+        <a id="download-link" class="btn-download" href="#" download>
+          Download Video
+        </a>
+      </div>
+
+      <div id="error-area" class="hidden">
+        <p id="error-text" class="error-text"></p>
+      </div>
+
+      <button class="btn-secondary" onclick="resetForm()">Start Over</button>
+    </div>
+  </main>
+
+  <script>
+    let pollInterval = null;
+
+    // --- Tab switching ---
+    function showTab(name) {
+      document.querySelectorAll('.tab-panel').forEach(p => p.classList.add('hidden'));
+      document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+      document.getElementById(`tab-${name}`).classList.remove('hidden');
+      event.target.classList.add('active');
+    }
+
+    // --- Form submission ---
+    document.getElementById('trim-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const data = new FormData(e.target);
+      await startJob('/trim', data);
+    });
+
+    document.getElementById('batch-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const data = new FormData(e.target);
+      await startJob('/batch', data);
+    });
+
+    async function startJob(endpoint, formData) {
+      showStatusPanel();
+
+      try {
+        const resp = await fetch(endpoint, { method: 'POST', body: formData });
+        const json = await resp.json();
+
+        if (json.error) {
+          showError(json.error);
+          return;
+        }
+
+        pollJob(json.job_id);
+      } catch (err) {
+        showError('Failed to start job: ' + err.message);
+      }
+    }
+
+    // --- Polling ---
+    function pollJob(jobId) {
+      let lastMessageCount = 0;
+
+      pollInterval = setInterval(async () => {
+        try {
+          const resp = await fetch(`/status/${jobId}`);
+          const json = await resp.json();
+
+          // Append new log messages
+          if (json.messages && json.messages.length > lastMessageCount) {
+            const newMsgs = json.messages.slice(lastMessageCount);
+            newMsgs.forEach(msg => appendLog(msg));
+            lastMessageCount = json.messages.length;
+          }
+
+          if (json.status === 'done') {
+            clearInterval(pollInterval);
+            setIndicator('done');
+            document.getElementById('status-label').textContent = 'Complete!';
+            showDownload(json.download_url);
+          } else if (json.status === 'error') {
+            clearInterval(pollInterval);
+            setIndicator('error');
+            document.getElementById('status-label').textContent = 'Error';
+            showError(json.error || 'Unknown error');
+          }
+        } catch (err) {
+          // Network glitch — keep polling
+        }
+      }, 2000);
+    }
+
+    // --- UI helpers ---
+    function showStatusPanel() {
+      document.getElementById('tab-single').classList.add('hidden');
+      document.getElementById('tab-batch').classList.add('hidden');
+      document.querySelector('.tabs').classList.add('hidden');
+      document.getElementById('status-panel').classList.remove('hidden');
+      document.getElementById('download-area').classList.add('hidden');
+      document.getElementById('error-area').classList.add('hidden');
+      document.getElementById('log').innerHTML = '';
+      setIndicator('running');
+      document.getElementById('status-label').textContent = 'Processing...';
+    }
+
+    function appendLog(msg) {
+      const log = document.getElementById('log');
+      const line = document.createElement('div');
+      line.className = 'log-line';
+      line.textContent = msg;
+      log.appendChild(line);
+      log.scrollTop = log.scrollHeight;
+    }
+
+    function showDownload(url) {
+      const area = document.getElementById('download-area');
+      const link = document.getElementById('download-link');
+      link.href = url;
+      area.classList.remove('hidden');
+    }
+
+    function showError(msg) {
+      const area = document.getElementById('error-area');
+      document.getElementById('error-text').textContent = msg;
+      area.classList.remove('hidden');
+    }
+
+    function setIndicator(state) {
+      const el = document.getElementById('status-indicator');
+      el.className = `indicator ${state}`;
+    }
+
+    function resetForm() {
+      if (pollInterval) clearInterval(pollInterval);
+      document.getElementById('status-panel').classList.add('hidden');
+      document.querySelector('.tabs').classList.remove('hidden');
+      document.getElementById('tab-single').classList.remove('hidden');
+      document.getElementById('tab-batch').classList.add('hidden');
+      document.querySelectorAll('.tab-btn').forEach((b, i) => {
+        b.classList.toggle('active', i === 0);
+      });
+      document.getElementById('trim-form').reset();
+      document.getElementById('batch-form').reset();
+    }
+  </script>
+</body>
+</html>
